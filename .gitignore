@@ -1,0 +1,18 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Manim output media
+media/
+
+# Slides and other build outputs
+slides/
+slides.html
+slides.pptx
+*.log
+
+# VS Code / IDE configs
+.vscode/
+.idea/
+.ipynb_checkpoints/
