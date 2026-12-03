@@ -1,6 +1,6 @@
-# manim_gnn
+# manim_gnn — Manim Utilities for Graph Neural Network Animations
 
-Graph Neural Network (GNN) and Spiking Graph Neural Network (SGNN) animations and interactive slide decks built with [Manim Community](https://www.manim.community/) and [Manim Slides](https://manim-slides.eertmans.be/).
+A Python toolkit of reusable [Manim Community](https://www.manim.community/) functions for animating Graph Neural Network (GNN) concepts—including message passing, attention weights, $K$-hop receptive fields, feature vectors, latent embeddings, and spiking dynamics—along with ready-to-render demo scenes and interactive [Manim Slides](https://manim-slides.eertmans.be/) presentations.
 
 ## Repository Structure
 
