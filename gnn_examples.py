@@ -489,3 +489,409 @@ class SpikingGNNShowcase(Scene):
             run_time=0.5,
         )
 
+
+class HierarchicalGNNShowcase(Scene):
+    """
+    Showcase and verification scene for the hierarchical & directed connectome
+    primitives in `gnn_utils.py`:
+    - `create_compartment_box` & `animate_hierarchical_pooling` (Level 0 -> 1 -> 2)
+    - `create_directed_graph`, `update_directed_weights`, `pulse_directed_edges`
+      (curved bidirectional arrows + self-loops)
+    - `create_attention_heatmap`, `update_attention_heatmap`, `highlight_heatmap_column`
+      (sender-row / receiver-column attention matrices with block-diagonal outlines)
+    - `animate_edge_lesion` & `restore_lesioned_edges`
+      (in silico unilateral pathway severing, blocked pulses, and restoration)
+
+    Render with:
+        manim -ql gnn_examples.py HierarchicalGNNShowcase
+    """
+
+    def construct(self):
+        self.camera.background_color = WHITE
+        VLPFC_COLOR = "#2563eb"  # Blue for vlPFC (45a, 46v)
+        PMV_COLOR = "#ea580c"    # Orange for PMv (F5hand, F5mouth)
+        TEXT_DARK = "#0f172a"
+        TEXT_MUTED = "#475569"
+
+        title = Text("Hierarchical Attention Connectome Showcase", font_size=32, color=TEXT_DARK)
+        title.to_edge(UP, buff=0.35)
+        subtitle = Text(
+            "1. Anatomical Compartments & Spatial Pooling (Level 0 -> 1 -> 2)",
+            font_size=20,
+            color=TEXT_MUTED,
+        ).next_to(title, DOWN, buff=0.14)
+        self.play(FadeIn(title), FadeIn(subtitle), run_time=0.5)
+
+        # ------------------------------------------------------------------
+        # Stage 1: Three-tier anatomical compartments & hierarchical pooling
+        # ------------------------------------------------------------------
+        array_specs = [
+            ("45a", -4.5, VLPFC_COLOR),
+            ("46v", -1.5, VLPFC_COLOR),
+            ("F5hand", 1.5, PMV_COLOR),
+            ("F5mouth", 4.5, PMV_COLOR),
+        ]
+
+        l0_nodes_by_array = {}
+        l0_boxes = VGroup()
+        l1_nodes = {}
+
+        for name, x_center, col in array_specs:
+            # 4 representative micro-channels arranged in a 2x2 grid per array
+            ch_dots = VGroup()
+            offsets = [(-0.42, 0.25), (0.42, 0.25), (-0.42, -0.25), (0.42, -0.25)]
+            for dx, dy in offsets:
+                d = Dot(
+                    point=np.array([x_center + dx, -2.0 + dy, 0.0]),
+                    radius=0.11,
+                    color=col,
+                ).set_stroke(color=WHITE, width=1.2)
+                ch_dots.add(d)
+            l0_nodes_by_array[name] = ch_dots
+
+            arr_box = gnn_utils.create_compartment_box(
+                ch_dots,
+                title=name,
+                color=col,
+                fill_opacity=0.08,
+                buff=0.3,
+                title_position="bottom",
+                title_font_size=16,
+            )
+            l0_boxes.add(arr_box)
+
+            l1_dot = Dot(
+                point=np.array([x_center, -0.15, 0.0]),
+                radius=0.34,
+                color=col,
+            ).set_stroke(color=TEXT_DARK, width=1.6)
+            short_name = {"F5hand": "F5h", "F5mouth": "F5m"}.get(name, name)
+            l1_lbl = Text(short_name, font_size=14, color=WHITE).move_to(l1_dot.get_center())
+            l1_nodes[name] = VGroup(l1_dot, l1_lbl)
+
+        vlpfc_outer = gnn_utils.create_compartment_box(
+            [l0_boxes[0], l0_boxes[1]],
+            title="vlPFC (Level 0)",
+            color=VLPFC_COLOR,
+            fill_opacity=0.03,
+            buff=0.22,
+            title_position="bottom",
+            title_font_size=16,
+            dashed=True,
+        )
+        pmv_outer = gnn_utils.create_compartment_box(
+            [l0_boxes[2], l0_boxes[3]],
+            title="PMv (Level 0)",
+            color=PMV_COLOR,
+            fill_opacity=0.03,
+            buff=0.22,
+            title_position="bottom",
+            title_font_size=16,
+            dashed=True,
+        )
+
+        l2_vlpfc = VGroup(
+            Dot(point=np.array([-3.0, 1.55, 0.0]), radius=0.36, color=VLPFC_COLOR).set_stroke(
+                color=TEXT_DARK, width=2.0
+            ),
+            Text("vlPFC", font_size=16, color=WHITE, weight=BOLD).move_to(
+                np.array([-3.0, 1.55, 0.0])
+            ),
+        )
+        l2_pmv = VGroup(
+            Dot(point=np.array([3.0, 1.55, 0.0]), radius=0.36, color=PMV_COLOR).set_stroke(
+                color=TEXT_DARK, width=2.0
+            ),
+            Text("PMv", font_size=16, color=WHITE, weight=BOLD).move_to(
+                np.array([3.0, 1.55, 0.0])
+            ),
+        )
+
+        all_l0_dots = VGroup(*l0_nodes_by_array.values())
+        all_l1_nodes = VGroup(*l1_nodes.values())
+        self.play(
+            FadeIn(vlpfc_outer),
+            FadeIn(pmv_outer),
+            FadeIn(l0_boxes),
+            FadeIn(all_l0_dots),
+            FadeIn(all_l1_nodes),
+            FadeIn(l2_vlpfc),
+            FadeIn(l2_pmv),
+            run_time=0.8,
+        )
+
+        # Pool Level 0 channels -> Level 1 arrays in parallel
+        pool_l0_l1_anims = []
+        for name, _, col in array_specs:
+            pool_l0_l1_anims.extend(
+                gnn_utils.animate_hierarchical_pooling(
+                    self,
+                    list(l0_nodes_by_array[name]),
+                    l1_nodes[name][0],
+                    color=col,
+                    show_funnel=False,
+                    play=False,
+                    run_time=0.85,
+                )
+            )
+        self.play(*pool_l0_l1_anims, run_time=0.85)
+
+        # Pool Level 1 arrays -> Level 2 regional workspaces with visible funnel
+        funnel_v = gnn_utils.animate_hierarchical_pooling(
+            self,
+            [l1_nodes["45a"][0], l1_nodes["46v"][0]],
+            l2_vlpfc[0],
+            color=VLPFC_COLOR,
+            show_funnel=True,
+            keep_funnel=True,
+            pulse_target=True,
+            run_time=0.75,
+        )
+        funnel_p = gnn_utils.animate_hierarchical_pooling(
+            self,
+            [l1_nodes["F5hand"][0], l1_nodes["F5mouth"][0]],
+            l2_pmv[0],
+            color=PMV_COLOR,
+            show_funnel=True,
+            keep_funnel=True,
+            pulse_target=True,
+            run_time=0.75,
+        )
+        self.wait(0.35)
+
+        self.play(
+            FadeOut(vlpfc_outer),
+            FadeOut(pmv_outer),
+            FadeOut(l0_boxes),
+            FadeOut(all_l0_dots),
+            FadeOut(all_l1_nodes),
+            FadeOut(l2_vlpfc),
+            FadeOut(l2_pmv),
+            FadeOut(funnel_v),
+            FadeOut(funnel_p),
+            run_time=0.5,
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 2: Directed Level 1 Graph + Linked Block-Diagonal Heatmap
+        # (Numbers from Figure 8B: Grasping Foraging -> Grasping Grooming)
+        # ------------------------------------------------------------------
+        sub2 = Text(
+            "2. Directed Level 1 Routing & Block-Diagonal Heatmap (Foraging -> Grooming)",
+            font_size=19,
+            color=TEXT_MUTED,
+        ).next_to(title, DOWN, buff=0.14)
+        self.play(Transform(subtitle, sub2), run_time=0.4)
+
+        l1_order = ["45a", "46v", "F5hand", "F5mouth"]
+        l1_edges = [
+            ("45a", "45a"),
+            ("46v", "46v"),
+            ("45a", "46v"),
+            ("46v", "45a"),
+            ("F5hand", "F5hand"),
+            ("F5mouth", "F5mouth"),
+            ("F5hand", "F5mouth"),
+            ("F5mouth", "F5hand"),
+        ]
+        l1_layout = {
+            "45a": np.array([-4.4, 0.85, 0.0]),
+            "46v": np.array([-1.9, 0.85, 0.0]),
+            "F5hand": np.array([-4.4, -1.55, 0.0]),
+            "F5mouth": np.array([-1.9, -1.55, 0.0]),
+        }
+
+        mat_forage = np.array(
+            [
+                [0.33, 0.35, 0.00, 0.00],
+                [0.67, 0.65, 0.00, 0.00],
+                [0.00, 0.00, 0.83, 0.81],
+                [0.00, 0.00, 0.17, 0.19],
+            ]
+        )
+        mat_groom = np.array(
+            [
+                [0.38, 0.40, 0.00, 0.00],
+                [0.62, 0.60, 0.00, 0.00],
+                [0.00, 0.00, 0.77, 0.77],
+                [0.00, 0.00, 0.23, 0.23],
+            ]
+        )
+
+        l1_edge_colors = {
+            e: (VLPFC_COLOR if e[0] in ("45a", "46v") else PMV_COLOR) for e in l1_edges
+        }
+        l1_graph = gnn_utils.create_directed_graph(
+            vertices=l1_order,
+            edges=l1_edges,
+            layout=l1_layout,
+            weights=mat_forage,
+            vertex_config={
+                "45a": {"fill_color": VLPFC_COLOR, "radius": 0.36},
+                "46v": {"fill_color": VLPFC_COLOR, "radius": 0.36},
+                "F5hand": {"fill_color": PMV_COLOR, "radius": 0.36},
+                "F5mouth": {"fill_color": PMV_COLOR, "radius": 0.36},
+            },
+            edge_colors=l1_edge_colors,
+            labels={"45a": "45a", "46v": "46v", "F5hand": "F5h", "F5mouth": "F5m"},
+            label_font_size=15,
+            self_loop_directions={
+                "45a": LEFT,
+                "46v": RIGHT,
+                "F5hand": LEFT,
+                "F5mouth": RIGHT,
+            },
+        )
+
+        heatmap = gnn_utils.create_attention_heatmap(
+            mat_forage,
+            row_labels=["45a", "46v", "F5h", "F5m"],
+            col_labels=["45a", "46v", "F5h", "F5m"],
+            cell_size=0.68,
+            cmap_colors=("#f8fafc", "#38bdf8", "#1e3a8a"),
+            mask_zero=True,
+            zero_color="#0f172a",
+            block_outlines=[
+                (range(0, 2), range(0, 2), VLPFC_COLOR, 3.2),
+                (range(2, 4), range(2, 4), PMV_COLOR, 3.2),
+            ],
+            center=RIGHT * 3.1 + DOWN * 0.35,
+        )
+
+        state_badge = Text("Grasping Foraging (Single-Array Dominance)", font_size=17, color=TEXT_DARK)
+        state_badge.to_edge(DOWN, buff=0.35)
+
+        self.play(FadeIn(l1_graph), FadeIn(heatmap), FadeIn(state_badge), run_time=0.8)
+
+        # Spotlight receiver column 2 (F5hand) to demonstrate Σ = 1.00 budget
+        col_hl = gnn_utils.highlight_heatmap_column(
+            self, heatmap, col_idx=2, color="#f59e0b", run_time=0.5
+        )
+        gnn_utils.pulse_directed_edges(
+            self, l1_graph, edges=[("46v", "45a"), ("F5hand", "F5mouth")], run_time=0.8
+        )
+
+        # Synchronized transition from Foraging -> Social Grooming
+        groom_badge = Text("Grasping Grooming (Balanced Partner Sharing)", font_size=17, color=VLPFC_COLOR)
+        groom_badge.to_edge(DOWN, buff=0.35)
+        self.play(
+            *gnn_utils.update_directed_weights(self, l1_graph, mat_groom, play=False),
+            *gnn_utils.update_attention_heatmap(self, heatmap, mat_groom, play=False),
+            Transform(state_badge, groom_badge),
+            run_time=0.9,
+        )
+        self.wait(0.45)
+
+        self.play(
+            FadeOut(l1_graph),
+            FadeOut(heatmap),
+            FadeOut(col_hl),
+            FadeOut(state_badge),
+            run_time=0.5,
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 3: Level 2 Push-Pull Polarization & Virtual Unilateral Lesion
+        # ------------------------------------------------------------------
+        sub3 = Text(
+            "3. Macro-Scale vlPFC <-> PMv Push-Pull & Virtual Pathway Lesion",
+            font_size=19,
+            color=TEXT_MUTED,
+        ).next_to(title, DOWN, buff=0.14)
+        self.play(Transform(subtitle, sub3), run_time=0.4)
+
+        l2_edges = [
+            ("vlPFC", "vlPFC"),
+            ("PMv", "PMv"),
+            ("vlPFC", "PMv"),
+            ("PMv", "vlPFC"),
+        ]
+        l2_layout = {
+            "vlPFC": np.array([-2.3, -0.2, 0.0]),
+            "PMv": np.array([2.3, -0.2, 0.0]),
+        }
+        l2_graph = gnn_utils.create_directed_graph(
+            vertices=["vlPFC", "PMv"],
+            edges=l2_edges,
+            layout=l2_layout,
+            weights={
+                ("vlPFC", "vlPFC"): 0.55,
+                ("PMv", "PMv"): 0.55,
+                ("vlPFC", "PMv"): 0.45,
+                ("PMv", "vlPFC"): 0.45,
+            },
+            vertex_config={
+                "vlPFC": {"fill_color": VLPFC_COLOR, "radius": 0.52},
+                "PMv": {"fill_color": PMV_COLOR, "radius": 0.52},
+            },
+            edge_colors={
+                ("vlPFC", "vlPFC"): VLPFC_COLOR,
+                ("PMv", "PMv"): PMV_COLOR,
+                ("vlPFC", "PMv"): "#dc2626",
+                ("PMv", "vlPFC"): "#0284c7",
+            },
+            labels=True,
+            label_font_size=20,
+            curve_angle=0.55,
+            self_loop_radius=0.46,
+            self_loop_directions={"vlPFC": LEFT, "PMv": RIGHT},
+        )
+        td_label = Text("Top-Down (vlPFC -> PMv)", font_size=16, color="#dc2626").move_to(
+            np.array([0.0, 1.05, 0.0])
+        )
+        bu_label = Text("Bottom-Up (PMv -> vlPFC)", font_size=16, color="#0284c7").move_to(
+            np.array([0.0, -1.45, 0.0])
+        )
+
+        self.play(FadeIn(l2_graph), FadeIn(td_label), FadeIn(bu_label), run_time=0.7)
+
+        # Push-pull shift: Top-Down surges while Bottom-Up suppresses
+        gnn_utils.update_directed_weights(
+            self,
+            l2_graph,
+            {
+                ("vlPFC", "vlPFC"): 0.78,
+                ("PMv", "PMv"): 0.18,
+                ("vlPFC", "PMv"): 0.82,
+                ("PMv", "vlPFC"): 0.22,
+            },
+            run_time=0.75,
+        )
+        gnn_utils.pulse_directed_edges(
+            self, l2_graph, edges=[("vlPFC", "PMv"), ("PMv", "vlPFC")], run_time=0.8
+        )
+
+        # In silico Top-Down unilateral lesion (self-loops & Bottom-Up remain intact)
+        lesion_note = Text(
+            "In Silico Unilateral Lesion: Severing vlPFC -> PMv (Self-Loops Intact)",
+            font_size=17,
+            color="#dc2626",
+        ).to_edge(DOWN, buff=0.35)
+        self.play(FadeIn(lesion_note), run_time=0.3)
+        gnn_utils.animate_edge_lesion(self, l2_graph, edges=[("vlPFC", "PMv")], run_time=0.7)
+
+        # Pulse both directions: Bottom-Up passes, Top-Down is blocked at the cut!
+        gnn_utils.pulse_directed_edges(
+            self,
+            l2_graph,
+            edges=[("vlPFC", "PMv"), ("PMv", "vlPFC")],
+            show_blocked=True,
+            run_time=0.95,
+        )
+        self.wait(0.3)
+
+        # Restore lesioned pathway cleanly
+        gnn_utils.restore_lesioned_edges(self, l2_graph, run_time=0.6)
+        self.wait(0.4)
+
+        self.play(
+            FadeOut(title),
+            FadeOut(subtitle),
+            FadeOut(l2_graph),
+            FadeOut(td_label),
+            FadeOut(bu_label),
+            FadeOut(lesion_note),
+            run_time=0.5,
+        )
+
+

@@ -4,8 +4,9 @@ GNN Animation Utilities Module
 This module provides helper functions and mobject wrappers to simplify
 constructing graphs, styling vertices/edges, attaching feature vectors or
 feature bar charts, visualizing 2D embedding spaces, animating message passing
-and attention weights, and building Spiking GNN (SGNN) raster plots and
-membrane potential gauges using Manim.
+and attention weights, building Spiking GNN (SGNN) raster plots and membrane
+potential gauges, and animating directed/hierarchical attention connectomes,
+attention heatmaps, spatial pooling tiers, and virtual pathway lesions in Manim.
 """
 
 from manim import *
@@ -1397,3 +1398,1333 @@ def update_membrane_potential(
         gauge.level = float(reset_level)
 
     return fired
+
+
+# ---------------------------------------------------------------------------
+# Color & Weight Mapping Helpers
+# ---------------------------------------------------------------------------
+
+def _sample_colormap(
+    value,
+    vmin=0.0,
+    vmax=1.0,
+    cmap_colors=("#f8fafc", "#38bdf8", "#1e3a8a"),
+):
+    """Interpolate a scalar `value` through an ordered list of Manim colors."""
+    colors = [ManimColor(c) for c in cmap_colors]
+    if len(colors) == 0:
+        return ManimColor(WHITE)
+    if len(colors) == 1:
+        return colors[0]
+
+    denom = max(float(vmax) - float(vmin), 1e-8)
+    t = float(np.clip((float(value) - float(vmin)) / denom, 0.0, 1.0))
+    scaled = t * (len(colors) - 1)
+    idx = min(int(np.floor(scaled)), len(colors) - 2)
+    local_t = scaled - idx
+    return interpolate_color(colors[idx], colors[idx + 1], local_t)
+
+
+def _contrast_text_color(bg_color, dark="#0f172a", light=WHITE):
+    """Pick dark or light text color based on perceived luminance of `bg_color`."""
+    rgb = ManimColor(bg_color).to_rgb()
+    luminance = 0.299 * float(rgb[0]) + 0.587 * float(rgb[1]) + 0.114 * float(rgb[2])
+    return dark if luminance > 0.55 else light
+
+
+def _weight_to_style(weight, min_width=1.5, max_width=7.5, min_opacity=0.22, max_opacity=1.0):
+    """Map a normalized attention weight in `[0, 1]` to `(stroke_width, opacity)`."""
+    norm = float(np.clip(abs(float(weight)), 0.0, 1.0))
+    width = float(min_width) + norm * (float(max_width) - float(min_width))
+    opacity = float(min_opacity) + norm * (float(max_opacity) - float(min_opacity))
+    return width, opacity
+
+
+def _normalize_directed_weights(weights, vertex_order, edges):
+    """Convert a dict `{(u, v): w}` or 2D adjacency matrix `A[sender_i, receiver_j]` to a dict."""
+    if weights is None:
+        return {e: 0.5 for e in edges}
+    if isinstance(weights, dict):
+        return {e: float(weights.get(e, 0.0)) for e in edges}
+
+    mat = np.asarray(weights, dtype=float)
+    idx_map = {v: idx for idx, v in enumerate(vertex_order)}
+    resolved = {}
+    for u, v in edges:
+        if u in idx_map and v in idx_map:
+            resolved[(u, v)] = float(mat[idx_map[u], idx_map[v]])
+        else:
+            resolved[(u, v)] = 0.0
+    return resolved
+
+
+# ---------------------------------------------------------------------------
+# Directed & Bidirectional Attention Graphs (H-GNN / Connectomes)
+# ---------------------------------------------------------------------------
+
+def _build_directed_edge(
+    start_center,
+    end_center,
+    start_radius,
+    end_radius,
+    is_self_loop=False,
+    curve_angle=0.0,
+    edge_buff=0.06,
+    color="#64748b",
+    stroke_width=3.0,
+    stroke_opacity=0.85,
+    tip_length=0.16,
+    self_loop_radius=0.32,
+    self_loop_direction=UP,
+):
+    """Construct `(arrow_mobject, tip_free_path)` for a directed edge or self-loop."""
+    start_c = np.array(start_center, dtype=float)
+    end_c = np.array(end_center, dtype=float)
+
+    if is_self_loop:
+        loop_dir = np.array(self_loop_direction, dtype=float)
+        dir_norm = float(np.linalg.norm(loop_dir))
+        loop_dir = loop_dir / dir_norm if dir_norm > 1e-6 else np.array(UP, dtype=float)
+
+        base_ang = float(np.arctan2(loop_dir[1], loop_dir[0]))
+        loop_center = start_c + loop_dir * (start_radius + self_loop_radius * 0.68)
+        gap_half = 0.62
+        start_ang = base_ang + PI - gap_half
+        sweep_ang = -(TAU - 2.0 * gap_half)
+
+        path = Arc(
+            radius=self_loop_radius,
+            start_angle=start_ang,
+            angle=sweep_ang,
+            arc_center=loop_center,
+            color=color,
+            stroke_width=stroke_width,
+            stroke_opacity=stroke_opacity,
+        )
+    else:
+        delta = end_c - start_c
+        dist = float(np.linalg.norm(delta))
+        if dist < 1e-6:
+            u_hat = np.array(RIGHT, dtype=float)
+        else:
+            u_hat = delta / dist
+
+        if abs(curve_angle) < 1e-4:
+            p_start = start_c + u_hat * (start_radius + edge_buff)
+            p_end = end_c - u_hat * (end_radius + edge_buff)
+            path = Line(
+                p_start,
+                p_end,
+                color=color,
+                stroke_width=stroke_width,
+                stroke_opacity=stroke_opacity,
+            )
+        else:
+            # Rotate radial offsets so curved arcs leave and arrive cleanly at node borders
+            p_start = start_c + rotate_vector(u_hat, -curve_angle / 2.0) * (
+                start_radius + edge_buff
+            )
+            p_end = end_c + rotate_vector(-u_hat, curve_angle / 2.0) * (
+                end_radius + edge_buff
+            )
+            path = ArcBetweenPoints(
+                p_start,
+                p_end,
+                angle=curve_angle,
+                color=color,
+                stroke_width=stroke_width,
+                stroke_opacity=stroke_opacity,
+            )
+
+    clean_path = path.copy()
+    arrow = path.copy()
+    arrow.set_stroke(color=color, width=stroke_width, opacity=stroke_opacity)
+    arrow.add_tip(tip_length=tip_length, tip_width=tip_length * 0.78)
+    for tip in arrow.get_tips():
+        tip.set_fill(color=color, opacity=stroke_opacity)
+        tip.set_stroke(color=color, width=0.0, opacity=stroke_opacity)
+
+    return arrow, clean_path
+
+
+def _animate_directed_edge_style(edge_mob, color, width, opacity):
+    """Return animation list updating both curve stroke and arrowhead tip fill/opacity."""
+    anims = [edge_mob.animate.set_stroke(color=color, width=width, opacity=opacity)]
+    for tip in edge_mob.get_tips():
+        anims.append(
+            tip.animate.set_fill(color=color, opacity=opacity).set_stroke(
+                color=color, width=0.0, opacity=opacity
+            )
+        )
+    return anims
+
+
+class DirectedAttentionGraph(VGroup):
+    """Directed graph container supporting asymmetric curved edges, self-loops, and lesions.
+
+    Follows the adjacency convention `A[i, j]` where row `i` is the sender node
+    and column `j` is the receiver node.
+    """
+
+    def __init__(
+        self,
+        vertex_order,
+        vertices,
+        vertex_labels,
+        vertex_radii,
+        edges,
+        edge_paths,
+        weights,
+        edge_base_colors,
+        edge_style_params,
+    ):
+        items = list(edges.values()) + list(vertices.values()) + list(vertex_labels.values())
+        super().__init__(*items)
+        self.vertex_order = list(vertex_order)
+        self.vertices = vertices
+        self.vertex_labels = vertex_labels
+        self.vertex_radii = vertex_radii
+        self.edges = edges
+        self.edge_paths = edge_paths
+        self.weights = dict(weights)
+        self.edge_base_colors = dict(edge_base_colors)
+        self.edge_style_params = dict(edge_style_params)
+        self.lesioned_edges = set()
+        self.lesion_markers = {}
+        self.lesion_remnants = {}
+        self.pre_lesion_styles = {}
+
+
+def create_directed_graph(
+    vertices,
+    edges,
+    layout,
+    weights=None,
+    default_color="#38bdf8",
+    default_edge_color="#64748b",
+    default_radius=0.28,
+    vertex_stroke_color=WHITE,
+    vertex_stroke_width=2.0,
+    vertex_config=None,
+    edge_colors=None,
+    labels=None,
+    label_color=WHITE,
+    label_font_size=18,
+    curve_angle=0.42,
+    edge_buff=0.06,
+    tip_length=0.16,
+    min_width=1.5,
+    max_width=7.5,
+    min_opacity=0.22,
+    max_opacity=1.0,
+    self_loop_radius=0.32,
+    self_loop_directions=None,
+):
+    """Create a directed graph with curved bidirectional arrows, optional self-loops, and weights.
+
+    Opposing edge pairs `(u, v)` and `(v, u)` are automatically curved apart so
+    top-down vs. bottom-up or reciprocal pathways remain visually distinct.
+
+    Args:
+        vertices (list): Ordered list of node identifiers.
+        edges (list of tuples): Directed `(sender, receiver)` tuples, including `(u, u)` self-loops.
+        layout (dict): Mapping `{node_id: np.ndarray([x, y, 0.0])}`.
+        weights (dict or np.ndarray, optional): Mapping `{(u, v): weight}` or 2D matrix
+            `A[sender_i, receiver_j]` indexed by `vertices`. Defaults to uniform `0.5`.
+        default_color (str, optional): Default node fill color. Defaults to `"#38bdf8"`.
+        default_edge_color (str, optional): Default arrow color. Defaults to `"#64748b"`.
+        default_radius (float, optional): Default node radius. Defaults to 0.28.
+        vertex_stroke_color (str, optional): Node border stroke color. Defaults to `WHITE`.
+        vertex_stroke_width (float, optional): Node border stroke width. Defaults to 2.0.
+        vertex_config (dict, optional): Per-node overrides `{v: {"fill_color": ..., "radius": ...}}`.
+        edge_colors (dict, optional): Per-edge color overrides `{(u, v): color}`.
+        labels (dict or bool, optional): If `True`, label nodes with `str(v)`; if `dict`,
+            map `{v: label_text}`; if `None`/`False`, no labels.
+        label_color (str, optional): Node label text color. Defaults to `WHITE`.
+        label_font_size (int, optional): Node label font size. Defaults to 18.
+        curve_angle (float, optional): Arc bend angle (radians) for bidirectional edge pairs.
+            Defaults to 0.42.
+        edge_buff (float, optional): Clearance between node perimeter and arrow endpoints.
+        tip_length (float, optional): Arrowhead length. Defaults to 0.16.
+        min_width (float, optional): Stroke width at weight `0.0`. Defaults to 1.5.
+        max_width (float, optional): Stroke width at weight `1.0`. Defaults to 7.5.
+        min_opacity (float, optional): Opacity at weight `0.0`. Defaults to 0.22.
+        max_opacity (float, optional): Opacity at weight `1.0`. Defaults to 1.0.
+        self_loop_radius (float, optional): Radius of self-loop arcs. Defaults to 0.32.
+        self_loop_directions (dict, optional): Per-node unit vectors `{v: UP/DOWN/LEFT/RIGHT}`
+            controlling self-loop orientation. Defaults to pointing radially away from centroid.
+
+    Returns:
+        DirectedAttentionGraph: VGroup exposing `.vertices`, `.edges`, `.edge_paths`, `.weights`.
+    """
+    edge_list = list(edges)
+    edge_set = set(edge_list)
+    resolved_weights = _normalize_directed_weights(weights, vertices, edge_list)
+    edge_colors_map = edge_colors or {}
+    v_cfg = vertex_config or {}
+    loop_dirs = self_loop_directions or {}
+
+    coords = np.array([layout[v] for v in vertices], dtype=float)
+    centroid = coords.mean(axis=0) if len(coords) > 0 else np.zeros(3)
+
+    vertex_mobs = {}
+    vertex_labels = {}
+    vertex_radii = {}
+
+    for v in vertices:
+        cfg = v_cfg.get(v, {}) if isinstance(v_cfg.get(v), dict) else {}
+        fill_color = cfg.get("fill_color", default_color)
+        radius = float(cfg.get("radius", default_radius))
+        stroke_col = cfg.get("stroke_color", vertex_stroke_color)
+        stroke_w = float(cfg.get("stroke_width", vertex_stroke_width))
+
+        dot = Dot(point=layout[v], radius=radius, color=fill_color)
+        dot.set_fill(color=fill_color, opacity=1.0)
+        if stroke_w > 0:
+            dot.set_stroke(color=stroke_col, width=stroke_w)
+        vertex_mobs[v] = dot
+        vertex_radii[v] = radius
+
+        lbl_text = None
+        if labels is True:
+            lbl_text = str(v)
+        elif isinstance(labels, dict) and v in labels:
+            lbl_text = str(labels[v])
+
+        if lbl_text is not None:
+            lbl = Text(lbl_text, font_size=label_font_size, color=label_color)
+            lbl.move_to(layout[v])
+            vertex_labels[v] = lbl
+
+    edge_mobs = {}
+    edge_paths = {}
+    edge_base_colors = {}
+
+    for u, v in edge_list:
+        if u not in layout or v not in layout:
+            continue
+        is_self = u == v
+        has_reverse = (not is_self) and ((v, u) in edge_set)
+        ang = -abs(float(curve_angle)) if has_reverse else 0.0
+
+        w = resolved_weights.get((u, v), 0.5)
+        width, opacity = _weight_to_style(
+            w,
+            min_width=min_width,
+            max_width=max_width,
+            min_opacity=min_opacity,
+            max_opacity=max_opacity,
+        )
+        col = edge_colors_map.get((u, v), default_edge_color)
+        edge_base_colors[(u, v)] = col
+
+        if is_self:
+            if u in loop_dirs:
+                ldir = loop_dirs[u]
+            else:
+                radial = np.array(layout[u], dtype=float) - centroid
+                ldir = radial if float(np.linalg.norm(radial)) > 1e-4 else UP
+        else:
+            ldir = UP
+
+        arrow, clean_path = _build_directed_edge(
+            start_center=layout[u],
+            end_center=layout[v],
+            start_radius=vertex_radii[u],
+            end_radius=vertex_radii[v],
+            is_self_loop=is_self,
+            curve_angle=ang,
+            edge_buff=edge_buff,
+            color=col,
+            stroke_width=width,
+            stroke_opacity=opacity,
+            tip_length=tip_length,
+            self_loop_radius=self_loop_radius,
+            self_loop_direction=ldir,
+        )
+        edge_mobs[(u, v)] = arrow
+        edge_paths[(u, v)] = clean_path
+
+    return DirectedAttentionGraph(
+        vertex_order=vertices,
+        vertices=vertex_mobs,
+        vertex_labels=vertex_labels,
+        vertex_radii=vertex_radii,
+        edges=edge_mobs,
+        edge_paths=edge_paths,
+        weights=resolved_weights,
+        edge_base_colors=edge_base_colors,
+        edge_style_params={
+            "min_width": min_width,
+            "max_width": max_width,
+            "min_opacity": min_opacity,
+            "max_opacity": max_opacity,
+        },
+    )
+
+
+def update_directed_weights(
+    scene,
+    dir_graph,
+    new_weights,
+    min_width=None,
+    max_width=None,
+    min_opacity=None,
+    max_opacity=None,
+    edge_colors=None,
+    play=True,
+    run_time=0.8,
+):
+    """Smoothly update directed edge widths, opacities, and colors from new attention weights.
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        dir_graph (DirectedAttentionGraph): Graph returned by `create_directed_graph`.
+        new_weights (dict or np.ndarray): Mapping `{(u, v): weight}` or 2D adjacency matrix
+            `A[sender_i, receiver_j]`.
+        min_width (float, optional): Override minimum stroke width.
+        max_width (float, optional): Override maximum stroke width.
+        min_opacity (float, optional): Override minimum opacity.
+        max_opacity (float, optional): Override maximum opacity.
+        edge_colors (dict, optional): Optional per-edge color overrides `{(u, v): color}`.
+        play (bool, optional): If True, executes `scene.play` directly. Defaults to True.
+        run_time (float, optional): Transition duration. Defaults to 0.8.
+
+    Returns:
+        list: List of Animation objects.
+    """
+    params = dir_graph.edge_style_params
+    mw = params["min_width"] if min_width is None else min_width
+    xw = params["max_width"] if max_width is None else max_width
+    mo = params["min_opacity"] if min_opacity is None else min_opacity
+    xo = params["max_opacity"] if max_opacity is None else max_opacity
+
+    edges_to_update = (
+        list(new_weights.keys()) if isinstance(new_weights, dict) else list(dir_graph.edges.keys())
+    )
+    resolved = _normalize_directed_weights(new_weights, dir_graph.vertex_order, edges_to_update)
+    color_overrides = edge_colors or {}
+
+    animations = []
+    for edge_key, w in resolved.items():
+        if edge_key not in dir_graph.edges:
+            continue
+        dir_graph.weights[edge_key] = w
+        if edge_key in dir_graph.lesioned_edges:
+            continue
+
+        width, opacity = _weight_to_style(
+            w, min_width=mw, max_width=xw, min_opacity=mo, max_opacity=xo
+        )
+        col = color_overrides.get(edge_key, dir_graph.edge_base_colors.get(edge_key, "#64748b"))
+        dir_graph.edge_base_colors[edge_key] = col
+        animations.extend(
+            _animate_directed_edge_style(dir_graph.edges[edge_key], col, width, opacity)
+        )
+
+    if play and animations:
+        scene.play(*animations, run_time=run_time)
+    return animations
+
+
+def pulse_directed_edges(
+    scene,
+    dir_graph,
+    edges=None,
+    color=None,
+    weights=None,
+    style="both",
+    ball_radius=0.075,
+    glow_layers=2,
+    time_width=0.35,
+    show_blocked=True,
+    blocked_color="#ef4444",
+    play=True,
+    run_time=0.85,
+):
+    """Send directional pulses along curved edges (and optionally show blocked pulses on lesioned edges).
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        dir_graph (DirectedAttentionGraph): Directed graph mobject.
+        edges (list of tuples, optional): Directed `(u, v)` edges to pulse. Defaults to all edges.
+        color (str, optional): Override pulse color. Defaults to each edge's base color.
+        weights (dict, optional): Optional weights scaling orb size and flash width.
+            Defaults to `dir_graph.weights`.
+        style (str, optional): `"flash"`, `"ball"`, or `"both"`. Defaults to `"both"`.
+        ball_radius (float, optional): Base radius of traveling orbs. Defaults to 0.075.
+        glow_layers (int, optional): Halo rings around orbs. Defaults to 2.
+        time_width (float, optional): Tail fraction for `ShowPassingFlash`. Defaults to 0.35.
+        show_blocked (bool, optional): If True, pulses on lesioned edges travel halfway and
+            dissipate at the surgical cut mark. If False, lesioned edges are skipped.
+        blocked_color (str, optional): Color used when a pulse hits a lesion cut. Defaults to `"#ef4444"`.
+        play (bool, optional): If True, executes `scene.play` directly. Defaults to True.
+        run_time (float, optional): Pulse duration. Defaults to 0.85.
+
+    Returns:
+        list: List of Animation objects.
+    """
+    if style not in ("flash", "ball", "both"):
+        raise ValueError(f"Unknown pulse style '{style}'. Choose from: 'flash', 'ball', 'both'.")
+
+    target_edges = list(dir_graph.edges.keys()) if edges is None else list(edges)
+    weight_lookup = weights if isinstance(weights, dict) else dir_graph.weights
+    animations = []
+
+    for edge_key in target_edges:
+        if edge_key not in dir_graph.edge_paths:
+            continue
+        path = dir_graph.edge_paths[edge_key]
+        w = float(np.clip(abs(weight_lookup.get(edge_key, 0.5)), 0.05, 1.0))
+        pulse_col = color or dir_graph.edge_base_colors.get(edge_key, YELLOW)
+        flash_w = 2.5 + 5.0 * w
+        orb_r = ball_radius * (0.65 + 0.75 * w)
+
+        if edge_key in dir_graph.lesioned_edges:
+            if not show_blocked:
+                continue
+            blocked_orb = create_glowing_node(
+                center=path.point_from_proportion(0.0),
+                color=pulse_col,
+                radius=orb_r,
+                glow_layers=glow_layers,
+                max_scale=2.0,
+                core_stroke_width=0.0,
+            )
+            base_ops = [float(sub.get_fill_opacity()) for sub in blocked_orb]
+            c_start = ManimColor(pulse_col)
+            c_block = ManimColor(blocked_color)
+
+            def _make_blocked_updater(
+                _path=path,
+                _ops=base_ops,
+                _c0=c_start,
+                _c1=c_block,
+            ):
+                def _update(mob, alpha):
+                    # Travel up to 44% (just before the midpoint cut) and dissipate in red
+                    prop = min(alpha / 0.65, 1.0) * 0.44
+                    mob.move_to(_path.point_from_proportion(prop))
+                    if alpha < 0.6:
+                        op_scale = min(alpha / 0.12, 1.0)
+                        cur_col = _c0
+                    else:
+                        t = (alpha - 0.6) / 0.4
+                        op_scale = max(1.0 - t, 0.0)
+                        cur_col = interpolate_color(_c0, _c1, min(t * 2.0, 1.0))
+                    for sub, bop in zip(mob, _ops):
+                        sub.set_fill(color=cur_col, opacity=bop * op_scale)
+
+                return _update
+
+            animations.append(
+                UpdateFromAlphaFunc(
+                    blocked_orb, _make_blocked_updater(), run_time=run_time, remover=True
+                )
+            )
+            continue
+
+        if style in ("flash", "both"):
+            flash_path = path.copy().set_stroke(color=pulse_col, width=flash_w, opacity=1.0)
+            animations.append(
+                ShowPassingFlash(flash_path, time_width=time_width, run_time=run_time)
+            )
+
+        if style in ("ball", "both"):
+            orb = create_glowing_node(
+                center=path.point_from_proportion(0.0),
+                color=pulse_col,
+                radius=orb_r,
+                glow_layers=glow_layers,
+                max_scale=2.2,
+                core_stroke_width=0.0,
+            )
+            orb.add(
+                Dot(
+                    point=path.point_from_proportion(0.0),
+                    radius=orb_r * 0.4,
+                    color=WHITE,
+                    fill_opacity=0.85,
+                )
+            )
+            base_ops = [float(sub.get_fill_opacity()) for sub in orb]
+
+            def _make_directed_orb_updater(_path=path, _ops=base_ops):
+                def _update(mob, alpha):
+                    mob.move_to(_path.point_from_proportion(alpha))
+                    # Smooth fade-in at exit and fade-out into target arrowhead
+                    fade_in = min(alpha / 0.1, 1.0)
+                    fade_out = min((1.0 - alpha) / 0.12, 1.0)
+                    op_scale = float(np.clip(min(fade_in, fade_out), 0.0, 1.0))
+                    for sub, bop in zip(mob, _ops):
+                        sub.set_fill(opacity=bop * op_scale)
+
+                return _update
+
+            animations.append(
+                UpdateFromAlphaFunc(
+                    orb, _make_directed_orb_updater(), run_time=run_time, remover=True
+                )
+            )
+
+    if play and animations:
+        scene.play(*animations, run_time=run_time)
+    return animations
+
+
+# ---------------------------------------------------------------------------
+# Animated Attention / Adjacency Matrix Heatmap
+# ---------------------------------------------------------------------------
+
+class AttentionHeatmap(VGroup):
+    """Animated 2D attention/adjacency matrix (`rows = sender i, cols = receiver j`)."""
+
+    def __init__(
+        self,
+        cells,
+        value_texts,
+        row_labels,
+        col_labels,
+        axis_title_mobs,
+        block_outlines,
+        matrix,
+        vmin,
+        vmax,
+        cmap_colors,
+        cell_size,
+        show_values,
+        value_fmt,
+        value_font_size,
+        mask_zero,
+        zero_color,
+    ):
+        items = []
+        for row in cells:
+            items.extend(row)
+        for row in value_texts:
+            for txt in row:
+                if txt is not None:
+                    items.append(txt)
+        items.extend(block_outlines)
+        items.extend(row_labels)
+        items.extend(col_labels)
+        items.extend(axis_title_mobs)
+        super().__init__(*items)
+
+        self.cells = cells
+        self.value_texts = value_texts
+        self.row_labels = row_labels
+        self.col_labels = col_labels
+        self.axis_title_mobs = axis_title_mobs
+        self.block_outlines = block_outlines
+        self.matrix = np.array(matrix, dtype=float)
+        self.vmin = float(vmin)
+        self.vmax = float(vmax)
+        self.cmap_colors = tuple(cmap_colors)
+        self.cell_size = float(cell_size)
+        self.show_values = bool(show_values)
+        self.value_fmt = value_fmt
+        self.value_font_size = value_font_size
+        self.mask_zero = bool(mask_zero)
+        self.zero_color = zero_color
+
+
+def create_attention_heatmap(
+    matrix,
+    row_labels=None,
+    col_labels=None,
+    cell_size=0.62,
+    cmap_colors=("#f8fafc", "#38bdf8", "#1e3a8a"),
+    vmin=0.0,
+    vmax=1.0,
+    show_values=True,
+    value_fmt="{:.2f}",
+    mask_zero=False,
+    zero_color="#0f172a",
+    grid_stroke_color="#cbd5e1",
+    grid_stroke_width=1.0,
+    label_color="#334155",
+    label_font_size=16,
+    value_font_size=14,
+    axis_titles=("Sender (i)", "Receiver (j)"),
+    block_outlines=None,
+    center=ORIGIN,
+):
+    """Build an animated attention heatmap following the sender-row / receiver-column convention.
+
+    Args:
+        matrix (array-like): 2D numeric matrix of shape `(R, C)`.
+        row_labels (list of str, optional): Labels for sender rows.
+        col_labels (list of str, optional): Labels for receiver columns.
+        cell_size (float, optional): Side length of each square cell in scene units.
+        cmap_colors (tuple of str, optional): Color ramp from `vmin` to `vmax`.
+        vmin (float, optional): Lower bound of colormap scaling. Defaults to 0.0.
+        vmax (float, optional): Upper bound of colormap scaling. Defaults to 1.0.
+        show_values (bool, optional): Render numeric value inside each cell. Defaults to True.
+        value_fmt (str, optional): Format string for cell values. Defaults to `"{:.2f}"`.
+        mask_zero (bool, optional): Render exact `0.0` cells in `zero_color` (useful for
+            anatomically masked block-diagonal connectomes). Defaults to False.
+        zero_color (str, optional): Fill color for masked zero cells. Defaults to `"#0f172a"`.
+        grid_stroke_color (str, optional): Cell border stroke color. Defaults to `"#cbd5e1"`.
+        grid_stroke_width (float, optional): Cell border stroke width. Defaults to 1.0.
+        label_color (str, optional): Row/column label text color. Defaults to `"#334155"`.
+        label_font_size (int, optional): Row/column label font size. Defaults to 16.
+        value_font_size (int, optional): Cell number font size. Defaults to 14.
+        axis_titles (tuple or None, optional): `(row_title, col_title)` captions, or `None`.
+        block_outlines (list of tuples, optional): Regional block highlights as
+            `(row_indices, col_indices, stroke_color, stroke_width)`.
+        center (np.ndarray, optional): Target 3D center of the heatmap group. Defaults to `ORIGIN`.
+
+    Returns:
+        AttentionHeatmap: VGroup subclass exposing `.cells`, `.value_texts`, `.matrix`.
+    """
+    mat = np.asarray(matrix, dtype=float)
+    n_rows, n_cols = mat.shape
+
+    cells = []
+    value_texts = []
+    grid_w = n_cols * cell_size
+    grid_h = n_rows * cell_size
+
+    for r in range(n_rows):
+        row_cells = []
+        row_texts = []
+        for c in range(n_cols):
+            val = float(mat[r, c])
+            is_masked = mask_zero and abs(val) < 1e-9
+            fill_col = (
+                ManimColor(zero_color)
+                if is_masked
+                else _sample_colormap(val, vmin=vmin, vmax=vmax, cmap_colors=cmap_colors)
+            )
+            cx = -grid_w / 2.0 + (c + 0.5) * cell_size
+            cy = grid_h / 2.0 - (r + 0.5) * cell_size
+
+            rect = Square(
+                side_length=cell_size,
+                fill_color=fill_col,
+                fill_opacity=1.0,
+                stroke_color=grid_stroke_color,
+                stroke_width=grid_stroke_width,
+            ).move_to(np.array([cx, cy, 0.0]))
+            row_cells.append(rect)
+
+            if show_values:
+                txt_str = "0" if is_masked else value_fmt.format(val)
+                txt_col = (
+                    "#64748b" if is_masked else _contrast_text_color(fill_col)
+                )
+                txt = Text(txt_str, font_size=value_font_size, color=txt_col)
+                txt.move_to(rect.get_center())
+                row_texts.append(txt)
+            else:
+                row_texts.append(None)
+        cells.append(row_cells)
+        value_texts.append(row_texts)
+
+    outline_mobs = []
+    if block_outlines:
+        for r_indices, c_indices, b_col, b_width in block_outlines:
+            r_idx = list(r_indices)
+            c_idx = list(c_indices)
+            sub_cells = VGroup(*[cells[r][c] for r in r_idx for c in c_idx])
+            frame = Rectangle(
+                width=sub_cells.width,
+                height=sub_cells.height,
+                stroke_color=b_col,
+                stroke_width=b_width,
+                fill_opacity=0.0,
+            ).move_to(sub_cells.get_center())
+            outline_mobs.append(frame)
+
+    row_lbl_mobs = []
+    if row_labels is not None:
+        for r, lbl in enumerate(row_labels[:n_rows]):
+            t = Text(str(lbl), font_size=label_font_size, color=label_color)
+            t.next_to(cells[r][0], LEFT, buff=0.16)
+            row_lbl_mobs.append(t)
+
+    col_lbl_mobs = []
+    if col_labels is not None:
+        for c, lbl in enumerate(col_labels[:n_cols]):
+            t = Text(str(lbl), font_size=label_font_size, color=label_color)
+            t.next_to(cells[0][c], UP, buff=0.14)
+            col_lbl_mobs.append(t)
+
+    axis_title_mobs = []
+    if axis_titles is not None:
+        row_title_str, col_title_str = axis_titles
+        grid_group = VGroup(*[cell for row in cells for cell in row])
+        if row_title_str:
+            ref_left = VGroup(*row_lbl_mobs) if row_lbl_mobs else grid_group
+            rt = Text(str(row_title_str), font_size=label_font_size, color=label_color)
+            rt.rotate(PI / 2.0)
+            rt.next_to(ref_left, LEFT, buff=0.22)
+            rt.set_y(grid_group.get_center()[1])
+            axis_title_mobs.append(rt)
+        if col_title_str:
+            ref_top = VGroup(*col_lbl_mobs) if col_lbl_mobs else grid_group
+            ct = Text(str(col_title_str), font_size=label_font_size, color=label_color)
+            ct.next_to(ref_top, UP, buff=0.18)
+            ct.set_x(grid_group.get_center()[0])
+            axis_title_mobs.append(ct)
+
+    heatmap = AttentionHeatmap(
+        cells=cells,
+        value_texts=value_texts,
+        row_labels=row_lbl_mobs,
+        col_labels=col_lbl_mobs,
+        axis_title_mobs=axis_title_mobs,
+        block_outlines=outline_mobs,
+        matrix=mat,
+        vmin=vmin,
+        vmax=vmax,
+        cmap_colors=cmap_colors,
+        cell_size=cell_size,
+        show_values=show_values,
+        value_fmt=value_fmt,
+        value_font_size=value_font_size,
+        mask_zero=mask_zero,
+        zero_color=zero_color,
+    )
+    heatmap.move_to(np.array(center, dtype=float))
+    return heatmap
+
+
+def update_attention_heatmap(
+    scene,
+    heatmap,
+    new_matrix,
+    play=True,
+    run_time=0.8,
+):
+    """Smoothly transition cell colors and numeric labels of an `AttentionHeatmap`.
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        heatmap (AttentionHeatmap): Heatmap returned by `create_attention_heatmap`.
+        new_matrix (array-like): Updated 2D matrix matching `heatmap.matrix.shape`.
+        play (bool, optional): If True, executes `scene.play` directly. Defaults to True.
+        run_time (float, optional): Transition duration. Defaults to 0.8.
+
+    Returns:
+        list: List of Animation objects.
+    """
+    mat = np.asarray(new_matrix, dtype=float)
+    n_rows, n_cols = mat.shape
+    if (n_rows, n_cols) != heatmap.matrix.shape:
+        raise ValueError(
+            f"Matrix shape {mat.shape} does not match heatmap shape {heatmap.matrix.shape}."
+        )
+
+    animations = []
+    for r in range(n_rows):
+        for c in range(n_cols):
+            val = float(mat[r, c])
+            is_masked = heatmap.mask_zero and abs(val) < 1e-9
+            fill_col = (
+                ManimColor(heatmap.zero_color)
+                if is_masked
+                else _sample_colormap(
+                    val,
+                    vmin=heatmap.vmin,
+                    vmax=heatmap.vmax,
+                    cmap_colors=heatmap.cmap_colors,
+                )
+            )
+            rect = heatmap.cells[r][c]
+            animations.append(rect.animate.set_fill(color=fill_col, opacity=1.0))
+
+            if heatmap.show_values and heatmap.value_texts[r][c] is not None:
+                txt_str = "0" if is_masked else heatmap.value_fmt.format(val)
+                txt_col = "#64748b" if is_masked else _contrast_text_color(fill_col)
+                target_txt = Text(
+                    txt_str, font_size=heatmap.value_font_size, color=txt_col
+                ).move_to(rect.get_center())
+                animations.append(Transform(heatmap.value_texts[r][c], target_txt))
+
+    heatmap.matrix = mat.copy()
+    if play and animations:
+        scene.play(*animations, run_time=run_time)
+    return animations
+
+
+def highlight_heatmap_column(
+    scene,
+    heatmap,
+    col_idx,
+    color="#f59e0b",
+    stroke_width=4.0,
+    show_sum_badge=True,
+    sum_label=None,
+    badge_font_size=15,
+    play=True,
+    run_time=0.5,
+):
+    """Spotlight a receiver column `col_idx` to illustrate the normalized input budget (`Σ α_ij = 1`).
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        heatmap (AttentionHeatmap): Target heatmap.
+        col_idx (int): Zero-based receiver column index.
+        color (str, optional): Highlight frame and badge color. Defaults to `"#f59e0b"`.
+        stroke_width (float, optional): Frame border thickness. Defaults to 4.0.
+        show_sum_badge (bool, optional): Attach a `Σ = <sum>` label below the column.
+        sum_label (str, optional): Custom badge string overriding the computed column sum.
+        badge_font_size (int, optional): Font size of the sum badge. Defaults to 15.
+        play (bool, optional): If True, animates `FadeIn` directly. Defaults to True.
+        run_time (float, optional): Animation duration. Defaults to 0.5.
+
+    Returns:
+        VGroup: Highlight frame (and optional sum badge) so the caller can later move or fade it out.
+    """
+    col_cells = VGroup(*[heatmap.cells[r][col_idx] for r in range(len(heatmap.cells))])
+    frame = RoundedRectangle(
+        width=col_cells.width + 0.08,
+        height=col_cells.height + 0.08,
+        corner_radius=0.06,
+        stroke_color=color,
+        stroke_width=stroke_width,
+        fill_opacity=0.0,
+    ).move_to(col_cells.get_center())
+
+    highlight = VGroup(frame)
+    if show_sum_badge:
+        col_sum = float(np.sum(heatmap.matrix[:, col_idx]))
+        label_str = sum_label if sum_label is not None else f"Σ = {col_sum:.2f}"
+        badge = Text(label_str, font_size=badge_font_size, color=color, weight=BOLD)
+        badge.next_to(frame, DOWN, buff=0.14)
+        highlight.add(badge)
+
+    if play:
+        scene.play(FadeIn(highlight), run_time=run_time)
+    return highlight
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical Compartments & Spatial Pooling (Level 0 -> Level 1 -> Level 2)
+# ---------------------------------------------------------------------------
+
+class CompartmentBox(VGroup):
+    """Labeled rounded container representing a cortical array, region, or GNN tier."""
+
+    def __init__(self, box, title=None, subtitle=None):
+        items = [box]
+        if title is not None:
+            items.append(title)
+        if subtitle is not None:
+            items.append(subtitle)
+        super().__init__(*items)
+        self.box = box
+        self.title = title
+        self.subtitle = subtitle
+
+
+def create_compartment_box(
+    target=None,
+    title="",
+    subtitle=None,
+    color="#2563eb",
+    fill_opacity=0.08,
+    stroke_width=2.5,
+    corner_radius=0.18,
+    buff=0.35,
+    title_position="top",
+    title_font_size=18,
+    title_color=None,
+    dashed=False,
+    width=None,
+    height=None,
+    center=ORIGIN,
+):
+    """Create a labeled anatomical/hierarchical compartment frame around mobjects or fixed dimensions.
+
+    Args:
+        target (Mobject or list of Mobject, optional): Mobject(s) to wrap. If None, uses
+            explicit `width`, `height`, and `center`.
+        title (str, optional): Compartment label (e.g., `"46v"`, `"F5hand"`, `"vlPFC"`).
+        subtitle (str, optional): Secondary caption placed below the title.
+        color (str, optional): Border and translucent fill tint. Defaults to `"#2563eb"`.
+        fill_opacity (float, optional): Background tint opacity. Defaults to 0.08.
+        stroke_width (float, optional): Border stroke width. Defaults to 2.5.
+        corner_radius (float, optional): Rounded corner radius. Defaults to 0.18.
+        buff (float, optional): Padding around `target`. Defaults to 0.35.
+        title_position (str, optional): `"top"`, `"bottom"`, `"top_inside"`, or `"bottom_inside"`.
+            Defaults to `"top"`.
+        title_font_size (int, optional): Font size for the title. Defaults to 18.
+        title_color (str, optional): Title text color. Defaults to `color`.
+        dashed (bool, optional): Render the border as a dashed line. Defaults to False.
+        width (float, optional): Explicit box width when `target` is None.
+        height (float, optional): Explicit box height when `target` is None.
+        center (np.ndarray, optional): Explicit box center when `target` is None.
+
+    Returns:
+        CompartmentBox: VGroup subclass exposing `.box`, `.title`, and `.subtitle`.
+    """
+    if target is not None:
+        wrapped = target if isinstance(target, Mobject) else VGroup(*target)
+        box_w = float(wrapped.width) + 2.0 * float(buff)
+        box_h = float(wrapped.height) + 2.0 * float(buff)
+        box_center = wrapped.get_center()
+        if title and title_position in ("top_inside", "bottom_inside"):
+            extra = 0.38 if subtitle is None else 0.62
+            box_h += extra
+            shift_dir = UP if title_position == "top_inside" else DOWN
+            box_center = box_center + shift_dir * (extra / 2.0)
+    else:
+        box_w = float(width if width is not None else 3.0)
+        box_h = float(height if height is not None else 2.0)
+        box_center = np.array(center, dtype=float)
+
+    base_rect = RoundedRectangle(
+        width=box_w,
+        height=box_h,
+        corner_radius=corner_radius,
+        stroke_color=color,
+        stroke_width=stroke_width,
+        fill_color=color,
+        fill_opacity=fill_opacity,
+    ).move_to(box_center)
+
+    if dashed:
+        fill_bg = base_rect.copy().set_stroke(width=0.0, opacity=0.0)
+        dashed_outline = DashedVMobject(
+            base_rect.copy().set_fill(opacity=0.0), num_dashes=max(int((box_w + box_h) * 4), 12)
+        )
+        box_mob = VGroup(fill_bg, dashed_outline)
+    else:
+        box_mob = base_rect
+
+    t_col = title_color if title_color is not None else color
+    title_mob = None
+    subtitle_mob = None
+
+    if title:
+        title_mob = Text(str(title), font_size=title_font_size, color=t_col, weight=BOLD)
+        if title_position == "top":
+            title_mob.next_to(base_rect, UP, buff=0.12)
+        elif title_position == "bottom":
+            title_mob.next_to(base_rect, DOWN, buff=0.12)
+        elif title_position == "top_inside":
+            title_mob.move_to(base_rect.get_top() + DOWN * 0.24)
+        elif title_position == "bottom_inside":
+            title_mob.move_to(base_rect.get_bottom() + UP * 0.24)
+        else:
+            raise ValueError(
+                f"Unknown title_position '{title_position}'. "
+                "Choose from: 'top', 'bottom', 'top_inside', 'bottom_inside'."
+            )
+
+        if subtitle:
+            subtitle_mob = Text(
+                str(subtitle), font_size=max(title_font_size - 4, 10), color=t_col
+            ).next_to(title_mob, DOWN, buff=0.06)
+
+    return CompartmentBox(box=box_mob, title=title_mob, subtitle=subtitle_mob)
+
+
+def animate_hierarchical_pooling(
+    scene,
+    source_mobjects,
+    target_mobject,
+    color="#38bdf8",
+    curved=True,
+    show_funnel=True,
+    keep_funnel=False,
+    funnel_opacity=0.3,
+    funnel_width=2.0,
+    ball_radius=0.075,
+    glow_layers=2,
+    pulse_target=True,
+    play=True,
+    run_time=0.95,
+):
+    """Animate scatter sum-pooling streams converging from lower-tier nodes into an upper-tier node.
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        source_mobjects (list of Mobject): Lower-tier node mobjects (e.g., channels or arrays).
+        target_mobject (Mobject): Upper-tier pooled node mobject (e.g., array or cortical region).
+        color (str, optional): Color of pooling streams and orbs. Defaults to `"#38bdf8"`.
+        curved (bool, optional): Use smooth S-curve `CubicBezier` connectors instead of straight
+            lines. Defaults to True.
+        show_funnel (bool, optional): Display translucent pooling funnel lines during flow.
+        keep_funnel (bool, optional): Keep the funnel lines on screen after the animation completes.
+        funnel_opacity (float, optional): Opacity of funnel connector curves. Defaults to 0.3.
+        funnel_width (float, optional): Stroke width of funnel connector curves. Defaults to 2.0.
+        ball_radius (float, optional): Core radius of pooling orbs. Defaults to 0.075.
+        glow_layers (int, optional): Halo layers on each pooling orb. Defaults to 2.
+        pulse_target (bool, optional): Trigger a subtle `Indicate` flash on `target_mobject`
+            upon arrival (when `play=True`). Defaults to True.
+        play (bool, optional): If True, executes `scene.play` directly. Defaults to True.
+        run_time (float, optional): Pooling flow duration. Defaults to 0.95.
+
+    Returns:
+        VGroup or list: Funnel `VGroup` if `play=True` (empty if `not keep_funnel`),
+        or `list[Animation]` if `play=False`.
+    """
+    dst_pos = target_mobject.get_center()
+    paths = []
+
+    for src in source_mobjects:
+        src_pos = src.get_center()
+        if curved:
+            delta = dst_pos - src_pos
+            # Smooth vertical or horizontal S-curve depending on dominant pooling axis
+            if abs(delta[1]) >= abs(delta[0]):
+                c1 = src_pos + np.array([0.0, delta[1] * 0.52, 0.0])
+                c2 = dst_pos - np.array([0.0, delta[1] * 0.45, 0.0])
+            else:
+                c1 = src_pos + np.array([delta[0] * 0.52, 0.0, 0.0])
+                c2 = dst_pos - np.array([delta[0] * 0.45, 0.0, 0.0])
+            curve = CubicBezier(src_pos, c1, c2, dst_pos)
+        else:
+            curve = Line(src_pos, dst_pos)
+        curve.set_stroke(color=color, width=funnel_width, opacity=funnel_opacity)
+        paths.append(curve)
+
+    funnel = VGroup(*paths)
+    orb_anims = []
+
+    for curve in paths:
+        orb = create_glowing_node(
+            center=curve.point_from_proportion(0.0),
+            color=color,
+            radius=ball_radius,
+            glow_layers=glow_layers,
+            max_scale=2.1,
+            core_stroke_width=0.0,
+        )
+        orb.add(
+            Dot(
+                point=curve.point_from_proportion(0.0),
+                radius=ball_radius * 0.4,
+                color=WHITE,
+                fill_opacity=0.85,
+            )
+        )
+        base_ops = [float(sub.get_fill_opacity()) for sub in orb]
+
+        def _make_pool_updater(_curve=curve, _ops=base_ops):
+            def _update(mob, alpha):
+                mob.move_to(_curve.point_from_proportion(alpha))
+                fade_in = min(alpha / 0.12, 1.0)
+                fade_out = min((1.0 - alpha) / 0.15, 1.0)
+                op_scale = float(np.clip(min(fade_in, fade_out), 0.0, 1.0))
+                for sub, bop in zip(mob, _ops):
+                    sub.set_fill(opacity=bop * op_scale)
+
+            return _update
+
+        orb_anims.append(
+            UpdateFromAlphaFunc(orb, _make_pool_updater(), run_time=run_time, remover=True)
+        )
+
+    if not play:
+        anims = []
+        if show_funnel and len(funnel) > 0:
+            anims.append(FadeIn(funnel, run_time=run_time * 0.3))
+        anims.extend(orb_anims)
+        return anims
+
+    if show_funnel and len(funnel) > 0:
+        scene.play(Create(funnel), run_time=0.35)
+
+    if orb_anims:
+        scene.play(*orb_anims, run_time=run_time)
+
+    if pulse_target:
+        scene.play(
+            Indicate(target_mobject, color=color, scale_factor=1.18),
+            run_time=0.35,
+        )
+
+    if show_funnel and not keep_funnel and len(funnel) > 0:
+        scene.play(FadeOut(funnel), run_time=0.3)
+        return VGroup()
+
+    return funnel if keep_funnel else VGroup()
+
+
+# ---------------------------------------------------------------------------
+# Virtual Pathway Lesions (In Silico Edge Severing & Restoration)
+# ---------------------------------------------------------------------------
+
+def _build_lesion_marker(point, color="#ef4444", size=0.22):
+    """Build a crisp red surgical cut `×` badge centered at `point`."""
+    half = float(size) / 2.0
+    backing = Circle(
+        radius=half * 1.15,
+        fill_color=color,
+        fill_opacity=0.18,
+        stroke_color=color,
+        stroke_width=1.8,
+    ).move_to(point)
+    slash1 = Line(
+        point + np.array([-half * 0.72, -half * 0.72, 0.0]),
+        point + np.array([half * 0.72, half * 0.72, 0.0]),
+        color=color,
+        stroke_width=3.8,
+    )
+    slash2 = Line(
+        point + np.array([-half * 0.72, half * 0.72, 0.0]),
+        point + np.array([half * 0.72, -half * 0.72, 0.0]),
+        color=color,
+        stroke_width=3.8,
+    )
+    return VGroup(backing, slash1, slash2)
+
+
+def animate_edge_lesion(
+    scene,
+    dir_graph,
+    edges,
+    lesion_color="#ef4444",
+    dim_opacity=0.14,
+    show_cut_marker=True,
+    marker_size=0.24,
+    dashed_remnant=True,
+    play=True,
+    run_time=0.65,
+):
+    """Surgically sever one or more directed edges on a `DirectedAttentionGraph`.
+
+    Leaves all untouched edges and self-loops intact, records lesioned edges on
+    `dir_graph.lesioned_edges` so subsequent pulses block/skip them, and stores
+    pre-lesion styling for reversible restoration via `restore_lesioned_edges`.
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        dir_graph (DirectedAttentionGraph): Target directed graph.
+        edges (list of tuples): Directed `(u, v)` edges to sever (e.g., `[("vlPFC", "PMv")]`).
+        lesion_color (str, optional): Color of cut markers and flashes. Defaults to `"#ef4444"`.
+        dim_opacity (float, optional): Residual opacity of severed pathway. Defaults to 0.14.
+        show_cut_marker (bool, optional): Place a red `×` marker at the edge midpoint.
+        marker_size (float, optional): Size of the `×` cut marker. Defaults to 0.24.
+        dashed_remnant (bool, optional): Replace solid arrow with a faint dashed remnant curve.
+        play (bool, optional): If True, executes `scene.play` directly. Defaults to True.
+        run_time (float, optional): Lesion animation duration. Defaults to 0.65.
+
+    Returns:
+        VGroup or list: Group of created lesion markers (when `play=True`), or
+        `list[Animation]` (when `play=False`).
+    """
+    animations = []
+    created_markers = VGroup()
+
+    for edge_key in edges:
+        if edge_key not in dir_graph.edges or edge_key in dir_graph.lesioned_edges:
+            continue
+
+        edge_mob = dir_graph.edges[edge_key]
+        path = dir_graph.edge_paths[edge_key]
+        params = dir_graph.edge_style_params
+        orig_w, orig_op = _weight_to_style(
+            dir_graph.weights.get(edge_key, 0.5),
+            min_width=params["min_width"],
+            max_width=params["max_width"],
+            min_opacity=params["min_opacity"],
+            max_opacity=params["max_opacity"],
+        )
+        orig_col = dir_graph.edge_base_colors.get(edge_key, "#64748b")
+        dir_graph.pre_lesion_styles[edge_key] = (orig_col, orig_w, orig_op)
+        dir_graph.lesioned_edges.add(edge_key)
+
+        target_op = 0.0 if dashed_remnant else dim_opacity
+        animations.extend(_animate_directed_edge_style(edge_mob, lesion_color, 1.5, target_op))
+
+        if dashed_remnant:
+            remnant = DashedVMobject(
+                path.copy().set_stroke(
+                    color=lesion_color, width=2.0, opacity=min(dim_opacity + 0.22, 0.55)
+                ),
+                num_dashes=10,
+            )
+            dir_graph.lesion_remnants[edge_key] = remnant
+            animations.append(FadeIn(remnant))
+
+        if show_cut_marker:
+            mid_pt = path.point_from_proportion(0.5)
+            marker = _build_lesion_marker(mid_pt, color=lesion_color, size=marker_size)
+            dir_graph.lesion_markers[edge_key] = marker
+            created_markers.add(marker)
+            animations.append(GrowFromCenter(marker))
+            animations.append(
+                Flash(
+                    mid_pt,
+                    color=lesion_color,
+                    flash_radius=marker_size * 1.15,
+                    num_lines=8,
+                    line_length=0.14,
+                    run_time=run_time,
+                )
+            )
+
+    if play:
+        if animations:
+            scene.play(*animations, run_time=run_time)
+        return created_markers
+    return animations
+
+
+def restore_lesioned_edges(
+    scene,
+    dir_graph,
+    edges=None,
+    play=True,
+    run_time=0.6,
+):
+    """Reversibly restore previously severed edges on a `DirectedAttentionGraph`.
+
+    Args:
+        scene (Scene): The active Manim Scene context.
+        dir_graph (DirectedAttentionGraph): Target directed graph.
+        edges (list of tuples, optional): Subset of lesioned `(u, v)` edges to restore.
+            If None, restores all currently lesioned edges.
+        play (bool, optional): If True, executes `scene.play` directly. Defaults to True.
+        run_time (float, optional): Restoration duration. Defaults to 0.6.
+
+    Returns:
+        list: List of Animation objects.
+    """
+    target_edges = (
+        list(dir_graph.lesioned_edges) if edges is None else list(edges)
+    )
+    animations = []
+
+    for edge_key in target_edges:
+        if edge_key not in dir_graph.lesioned_edges:
+            continue
+        dir_graph.lesioned_edges.discard(edge_key)
+
+        orig_col, orig_w, orig_op = dir_graph.pre_lesion_styles.pop(
+            edge_key,
+            (dir_graph.edge_base_colors.get(edge_key, "#64748b"), 3.0, 0.85),
+        )
+        # Recompute from current weight in case weights were updated while lesioned
+        params = dir_graph.edge_style_params
+        if edge_key in dir_graph.weights:
+            orig_w, orig_op = _weight_to_style(
+                dir_graph.weights[edge_key],
+                min_width=params["min_width"],
+                max_width=params["max_width"],
+                min_opacity=params["min_opacity"],
+                max_opacity=params["max_opacity"],
+            )
+
+        if edge_key in dir_graph.edges:
+            animations.extend(
+                _animate_directed_edge_style(dir_graph.edges[edge_key], orig_col, orig_w, orig_op)
+            )
+
+        marker = dir_graph.lesion_markers.pop(edge_key, None)
+        if marker is not None:
+            animations.append(FadeOut(marker, scale=0.5))
+
+        remnant = dir_graph.lesion_remnants.pop(edge_key, None)
+        if remnant is not None:
+            animations.append(FadeOut(remnant))
+
+    if play and animations:
+        scene.play(*animations, run_time=run_time)
+    return animations

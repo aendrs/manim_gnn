@@ -6,9 +6,9 @@ A Python toolkit of reusable [Manim Community](https://www.manim.community/) fun
 
 | Path | Description |
 | :--- | :--- |
-| `gnn_utils.py` | Reusable animation primitives for graph layouts, message passing, GAT attention weights, feature bars, 2D embedding plots, spiking raster plots, and membrane potential gauges. |
+| `gnn_utils.py` | Reusable animation primitives for graph layouts, message passing, GAT attention weights, feature bars, 2D embedding plots, spiking raster plots, membrane potential gauges, directed/hierarchical attention connectomes, animated heatmaps, spatial pooling, and virtual pathway lesions. |
 | `gnn_basics.py` | Foundational GNN scenes: `GraphRepresentation`, `MessagePassing`, `ReceptiveField`, and `FCNetworkToMessagePassing`. |
-| `gnn_examples.py` | Reference demos and full-feature showcases: `UtilityDemoScene`, `GraphTransformationDemo`, `AdvancedGNNShowcase`, and `SpikingGNNShowcase`. |
+| `gnn_examples.py` | Reference demos and full-feature showcases: `UtilityDemoScene`, `GraphTransformationDemo`, `AdvancedGNNShowcase`, `SpikingGNNShowcase`, and `HierarchicalGNNShowcase`. |
 | `spiking_gnn_slides.py` | Standalone Manim Slides presentation (`ParallelSpikeTrainsSlides`) transitioning from a single spiking neuron to a 5-node parallel raster plot. |
 | `notebook_test_animations.ipynb` | Interactive Jupyter notebook for prototyping animations with `%%manim`. |
 | `extract_frame.py` | Helper script to export individual PNG frames from rendered `.mp4` videos. |
@@ -35,14 +35,15 @@ Render outputs are written to `media/` (ignored by Git). Use `-ql` for fast low-
 
 ```bash
 # Low-quality preview
-manim -ql gnn_examples.py AdvancedGNNShowcase SpikingGNNShowcase
+manim -ql gnn_examples.py AdvancedGNNShowcase SpikingGNNShowcase HierarchicalGNNShowcase
 
 # High-quality 1080p60
-manim -qh gnn_examples.py AdvancedGNNShowcase SpikingGNNShowcase
+manim -qh gnn_examples.py AdvancedGNNShowcase SpikingGNNShowcase HierarchicalGNNShowcase
 ```
 
 * **`AdvancedGNNShowcase`**: Demonstrates automatic NetworkX layout (`kamada_kawai`), $K$-hop BFS receptive field waves, subgraph dimming, glowing target nodes, GAT attention weights ($\alpha_{ij}$) with weight-scaled traveling orbs, animated mini feature bars, and a side-by-side 2D latent embedding clustering plot.
 * **`SpikingGNNShowcase`**: Demonstrates Leaky Integrate-and-Fire (LIF) membrane potential integration, sub-threshold leak, threshold firing and reset around a node, and event-driven parallel spike trains with synchronized raster recording and outgoing synaptic pulses.
+* **`HierarchicalGNNShowcase`**: Demonstrates anatomical compartment frames, scatter sum-pooling across three spatial tiers (`Level 0 -> 1 -> 2`), curved bidirectional attention graphs with self-loops synced to block-diagonal heatmaps (`Σ = 1.00` receiver columns), and *in silico* unilateral pathway lesions with blocked pulses and restoration.
 
 ### Foundational GNN Scenes (`gnn_basics.py`)
 
@@ -91,6 +92,11 @@ Most animation helpers accept `play=True` (executes `scene.play(...)` immediatel
   * `create_raster_plot(...)` — multi-row parallel spike-train raster timelines with `.n2p(node_id, t)` lookup.
   * `animate_spike_event(..., propagate_edges=False)` — synchronized node flashes, safe resting-color revert, raster ticks, and optional outgoing synaptic pulses.
   * `attach_membrane_gauge(...)` & `update_membrane_potential(...)` — circular perimeter-locked membrane potential arc ($V_m$) supporting charge, leak, threshold flash, and reset.
+* **Directed & Hierarchical Attention Connectomes**
+  * `create_directed_graph(...)`, `update_directed_weights(...)`, & `pulse_directed_edges(...)` — directed graphs with curved opposing bidirectional arrows, oriented self-loops, matrix/dict weight updates (`A[sender_i, receiver_j]`), and directional (or lesion-blocked) pulses.
+  * `create_attention_heatmap(...)`, `update_attention_heatmap(...)`, & `highlight_heatmap_column(...)` — animated sender-row / receiver-column attention matrices with masked zero cells, regional block outlines, and normalized receiver-column highlights.
+  * `create_compartment_box(...)` & `animate_hierarchical_pooling(...)` — labeled solid/dashed anatomical compartment boxes and curved scatter sum-pooling streams across spatial tiers.
+  * `animate_edge_lesion(...)` & `restore_lesioned_edges(...)` — *in silico* surgical edge severing (cut `×` markers, dashed remnants, blocked pulses) and reversible pathway restoration.
 
 ### Quick Example
 
